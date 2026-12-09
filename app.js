@@ -49,7 +49,8 @@
   document.addEventListener('DOMContentLoaded', init);
 
   function init() {
-    ['badge', 'repo', 'key', 'remember', 'load', 'forget', 'schemaFile', 'valuesFile', 'preview',
+    ['badge', 'connect', 'connectLine', 'connectText', 'connectChange',
+      'repo', 'key', 'remember', 'load', 'forget', 'schemaFile', 'valuesFile', 'preview',
       'message', 'editor', 'search', 'onlyChanged', 'dirty', 'save', 'notes', 'groups', 'units', 'presets']
       .forEach(function (id) { el[id] = document.getElementById(id); });
 
@@ -66,6 +67,7 @@
       if (!el.remember.checked) removeStore(STORE_KEY);
       else if (el.key.value.trim()) writeStore(STORE_KEY, el.key.value.trim());
     });
+    el.connectChange.addEventListener('click', function () { showConnect(true); });
     el.preview.addEventListener('click', openPreview);
     el.search.addEventListener('input', applyFilter);
     el.onlyChanged.addEventListener('change', applyFilter);
@@ -227,6 +229,12 @@
     return btoa(binary);
   }
 
+  /** After a load the connection card folds to one line, so the form starts right under the badge. */
+  function showConnect(open) {
+    el.connect.hidden = !open;
+    el.connectLine.hidden = open || !state.schema;
+  }
+
   function confirmDiscard() {
     if (!state.schema || countUnsaved() === 0) return true;
     return window.confirm('Masz niezapisane zmiany. Wczytać mimo to?');
@@ -246,6 +254,8 @@
     readValues(valuesFile || {});
     render();
     el.editor.hidden = false;
+    el.connectText.textContent = mode === 'preview' ? 'Podgląd z plików' : 'Połączono: ' + state.repo;
+    showConnect(false);
     var parts = [mode === 'preview'
       ? 'Podgląd z plików: nic nie zostanie wysłane.'
       : 'Wczytano z repozytorium.'];
@@ -404,7 +414,19 @@
       (group.fields || []).forEach(function (field) { setValue(field.key, field['default']); });
       refreshAll();
     });
-    details.appendChild(reset);
+    if (group.id === EXPERIMENT_GROUP) {
+      var tools = make('div', 'group-tools');
+      tools.appendChild(reset);
+      [['rozwiń wszystkie', true], ['zwiń wszystkie', false]].forEach(function (pair) {
+        var button = make('button', 'link', pair[0]);
+        button.type = 'button';
+        button.addEventListener('click', function () { setAllExperiments(pair[1]); });
+        tools.appendChild(button);
+      });
+      details.appendChild(tools);
+    } else {
+      details.appendChild(reset);
+    }
 
     (group.fields || []).forEach(function (field) {
       details.appendChild(group.id === EXPERIMENT_GROUP && field.experiment
@@ -442,10 +464,34 @@
     return row;
   }
 
+  /**
+   * An experiment card: the header (name, short text, switch, chosen decision,
+   * a mark when its values changed) always shows; description, decision, notes
+   * and its numbers open with "szczegóły". Cards with changes start open.
+   */
   function renderExperiment(field) {
     var box = make('div', 'experiment');
+    box.dataset.experiment = field.key;
     box.dataset.search = (field.key + ' ' + (field.description || '') + ' ' + (field.experiment.compare || '')).toLowerCase();
-    box.appendChild(renderFieldRow(field.key));
+    var related = (field.experiment.related || []).filter(function (key) { return state.fields[key]; });
+    box.dataset.related = related.join(' ');
+
+    var head = renderFieldRow(field.key);
+    head.classList.add('experiment-head');
+    var text = head.querySelector('.field-text');
+    var status = make('p', 'experiment-status');
+    status.appendChild(make('span', 'decision-chip'));
+    status.appendChild(make('span', 'change-chip'));
+    text.appendChild(status);
+    var toggle = make('button', 'link experiment-toggle');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-label', 'szczegóły: ' + field.key);
+    toggle.addEventListener('click', function () { setExperimentOpen(box, body.hidden); });
+    text.appendChild(toggle);
+    box.appendChild(head);
+
+    var body = make('div', 'experiment-body');
+    box.appendChild(body);
 
     var info = make('dl', 'experiment-info');
     [['Co porównujemy', field.experiment.compare], ['Warianty', field.experiment.variants], ['Na co patrzeć', field.experiment.watch]]
@@ -454,7 +500,7 @@
         info.appendChild(make('dt', null, pair[0]));
         info.appendChild(make('dd', null, pair[1]));
       });
-    box.appendChild(info);
+    body.appendChild(info);
 
     var entry = state.experiments[field.key] || { decision: 'none', notes: '' };
     state.experiments[field.key] = entry;
@@ -469,11 +515,12 @@
     select.value = entry.decision;
     select.addEventListener('change', function () {
       entry.decision = select.value;
+      refreshExperiment(box);
       refreshDirty();
     });
     label.appendChild(select);
     decisionRow.appendChild(label);
-    box.appendChild(decisionRow);
+    body.appendChild(decisionRow);
 
     var notes = make('textarea', 'notes-input');
     notes.rows = 2;
@@ -484,20 +531,67 @@
       entry.notes = notes.value;
       refreshDirty();
     });
-    box.appendChild(notes);
+    body.appendChild(notes);
 
-    var related = (field.experiment.related || []).filter(function (key) { return state.fields[key]; });
     if (related.length) {
-      var list = make('div', 'related');
-      list.appendChild(make('p', 'related-title', 'Liczby tego eksperymentu (te same pola co w swoich grupach)'));
+      var list = make('details', 'related');
+      list.appendChild(make('summary', 'related-title', 'Liczby tego eksperymentu (' + related.length + ')'));
+      list.appendChild(make('p', 'hint', 'Te same pola co w swoich grupach: zmiana tu zmienia też tam.'));
       related.forEach(function (key) {
         var row = renderFieldRow(key);
         row.classList.add('related-field');
         list.appendChild(row);
       });
-      box.appendChild(list);
+      body.appendChild(list);
     }
+
+    var changed = experimentChanges(box);
+    setExperimentOpen(box, changed.changed > 0 || changed.unsaved > 0);
+    var relatedList = box.querySelector('.related');
+    if (relatedList && related.some(function (k) { return isChanged(k) || isUnsaved(k); })) relatedList.open = true;
     return box;
+  }
+
+  function setExperimentOpen(box, open) {
+    box.querySelector('.experiment-body').hidden = !open;
+    box.classList.toggle('open', open);
+    var toggle = box.querySelector('.experiment-toggle');
+    toggle.textContent = open ? 'zwiń ▴' : 'szczegóły ▾';
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  /** How many of the experiment's values (switch and its numbers) differ from default / from the file. */
+  function experimentChanges(box) {
+    var keys = [box.dataset.experiment].concat(box.dataset.related ? box.dataset.related.split(' ') : []);
+    var result = { changed: 0, unsaved: 0 };
+    keys.forEach(function (key) {
+      if (isChanged(key)) result.changed++;
+      if (isUnsaved(key)) result.unsaved++;
+    });
+    return result;
+  }
+
+  function refreshExperiment(box) {
+    var entry = state.experiments[box.dataset.experiment] || { decision: 'none' };
+    var decision = DECISIONS.filter(function (d) { return d[0] === entry.decision; })[0] || DECISIONS[0];
+    var chip = box.querySelector('.decision-chip');
+    chip.textContent = 'Decyzja: ' + decision[1];
+    chip.classList.toggle('decided', entry.decision !== 'none');
+    var changes = experimentChanges(box);
+    var parts = [];
+    if (changes.changed) parts.push('zmienione: ' + changes.changed);
+    if (changes.unsaved) parts.push('niezapisane: ' + changes.unsaved);
+    box.querySelector('.change-chip').textContent = parts.join(' · ');
+    box.classList.toggle('has-changes', changes.changed > 0);
+    box.classList.toggle('has-unsaved', changes.unsaved > 0);
+  }
+
+  function refreshExperiments() {
+    el.groups.querySelectorAll('.experiment').forEach(refreshExperiment);
+  }
+
+  function setAllExperiments(open) {
+    el.groups.querySelectorAll('.experiment').forEach(function (box) { setExperimentOpen(box, open); });
   }
 
   function makeInput(key) {
@@ -506,11 +600,19 @@
     input.dataset.input = key;
     input.setAttribute('aria-label', key);
     if (field.type === 'bool') {
+      // A switch with its state written next to it ("włączone" / "wyłączone").
       input.type = 'checkbox';
+      input.className = 'value-input switch-input';
+      input.setAttribute('role', 'switch');
       input.addEventListener('change', function () {
         setValue(key, input.checked ? 1 : 0);
         refreshKey(key);
       });
+      var wrap = make('label', 'switch');
+      wrap.appendChild(input);
+      wrap.appendChild(make('span', 'switch-track'));
+      wrap.appendChild(make('span', 'switch-state'));
+      return wrap;
     } else {
       input.type = 'text';
       input.inputMode = field.type === 'int' && field.min >= 0 ? 'numeric' : 'decimal';
@@ -714,8 +816,13 @@
     document.querySelectorAll('[data-input="' + cssEscape(key) + '"]').forEach(function (input) {
       // The box being typed in keeps its text; the other copies show the last good value.
       if (input === source || (problem && input === document.activeElement)) return;
-      if (field.type === 'bool') input.checked = state.current[key] !== 0;
-      else input.value = formatNumber(state.current[key]);
+      if (field.type === 'bool') {
+        input.checked = state.current[key] !== 0;
+        var stateText = input.parentNode.querySelector('.switch-state');
+        if (stateText) stateText.textContent = input.checked ? 'włączone' : 'wyłączone';
+      } else {
+        input.value = formatNumber(state.current[key]);
+      }
     });
     document.querySelectorAll('[data-key="' + cssEscape(key) + '"]').forEach(function (holder) {
       holder.classList.toggle('changed', isChanged(key));
@@ -739,6 +846,7 @@
       var label = el.groups.querySelector('[data-count-for="' + cssEscape(group.id) + '"]');
       if (label) label.textContent = changed ? 'zmienione: ' + changed : '';
     });
+    refreshExperiments();
   }
 
   function refreshDirty() {
@@ -762,11 +870,16 @@
       group.querySelectorAll(':scope > .field, :scope > .experiment').forEach(function (item) {
         var key = item.classList.contains('experiment') ? item.querySelector('.field').dataset.key : item.dataset.key;
         var related = item.classList.contains('experiment') ? Array.prototype.map.call(item.querySelectorAll('.related-field'), function (r) { return r.dataset.key; }) : [];
-        var matches = !term || item.dataset.search.indexOf(term) >= 0 ||
-          related.some(function (k) { return k.toLowerCase().indexOf(term) >= 0; });
+        var ownMatch = !term || item.dataset.search.indexOf(term) >= 0;
+        var relatedMatch = !!term && related.some(function (k) { return k.toLowerCase().indexOf(term) >= 0; });
         var changed = !onlyChanged || isChanged(key) || related.some(isChanged);
-        var show = matches && changed;
+        var show = (ownMatch || relatedMatch) && changed;
         item.hidden = !show;
+        if (show && relatedMatch && !ownMatch) {
+          // Found by one of its numbers: open the card and the list so the number is visible.
+          setExperimentOpen(item, true);
+          item.querySelector('.related').open = true;
+        }
         if (show) visible++;
       });
       group.hidden = visible === 0;
