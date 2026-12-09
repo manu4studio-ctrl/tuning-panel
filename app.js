@@ -1,0 +1,958 @@
+'use strict';
+
+/*
+ * Settings panel. Reads a list of variables (schema.json) and their values
+ * (values.json) from a private repository through api.github.com, shows a form
+ * and writes values.json back. The key stays in this tab (or, when the owner
+ * asks, in this device's local storage) and goes only to api.github.com.
+ * A preview mode opens the two files from the device, without network or key.
+ */
+(function () {
+  var API = 'https://api.github.com';
+  var API_VERSION = '2026-03-10';
+  var SCHEMA_FILE = 'schema.json';
+  var VALUES_FILE = 'values.json';
+  var FORMAT = 1;
+  var STORE_REPO = 'panel.repo';
+  var STORE_KEY = 'panel.key';
+  var EXPERIMENT_GROUP = 'Experimental';
+  var UNIT_PREFIX = 'units.';
+  var DECISIONS = [
+    ['none', 'bez decyzji'],
+    ['A', 'zostaje A'],
+    ['B', 'zostaje B'],
+    ['reject', 'odrzucam']
+  ];
+  var REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+  var state = {
+    mode: null,          // 'api' or 'preview'
+    repo: null,
+    key: null,
+    schema: null,
+    fields: {},          // key -> field (with .group, .unitId, .unitName, .fieldKey)
+    order: [],           // keys in schema order
+    current: {},         // key -> number (every key, default when not in the file)
+    loaded: {},          // key -> number, as loaded (for "not saved yet")
+    invalid: {},         // key -> error text (the input holds a bad value)
+    experiments: {},     // key -> { decision, notes }
+    presets: {},         // name -> { key: number }
+    loadedExtras: '',    // experiments and presets as loaded (JSON text)
+    savedAt: null,       // Date of the loaded or last saved file
+    sha: null,
+    unknown: [],         // keys of the loaded file that the list does not know
+    fileErrors: []       // values of the loaded file that break the rules
+  };
+
+  var el = {};
+
+  document.addEventListener('DOMContentLoaded', init);
+
+  function init() {
+    ['badge', 'repo', 'key', 'remember', 'load', 'forget', 'schemaFile', 'valuesFile', 'preview',
+      'message', 'editor', 'search', 'onlyChanged', 'dirty', 'save', 'notes', 'groups', 'units', 'presets']
+      .forEach(function (id) { el[id] = document.getElementById(id); });
+
+    el.repo.value = readStore(STORE_REPO) || '';
+    var storedKey = readStore(STORE_KEY);
+    if (storedKey) {
+      el.key.value = storedKey;
+      el.remember.checked = true;
+    }
+
+    el.load.addEventListener('click', loadFromApi);
+    el.forget.addEventListener('click', forgetKey);
+    el.remember.addEventListener('change', function () {
+      if (!el.remember.checked) removeStore(STORE_KEY);
+      else if (el.key.value.trim()) writeStore(STORE_KEY, el.key.value.trim());
+    });
+    el.preview.addEventListener('click', openPreview);
+    el.search.addEventListener('input', applyFilter);
+    el.onlyChanged.addEventListener('change', applyFilter);
+    el.save.addEventListener('click', save);
+    window.addEventListener('beforeunload', function (event) {
+      if (state.schema && countUnsaved() > 0) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // Storage (repository name always; the key only when asked)
+  // ------------------------------------------------------------------
+
+  function readStore(name) {
+    try { return window.localStorage.getItem(name); } catch (e) { return null; }
+  }
+
+  function writeStore(name, value) {
+    try { window.localStorage.setItem(name, value); } catch (e) { /* storage off: tab memory only */ }
+  }
+
+  function removeStore(name) {
+    try { window.localStorage.removeItem(name); } catch (e) { /* nothing stored */ }
+  }
+
+  function forgetKey() {
+    state.key = null;
+    el.key.value = '';
+    el.remember.checked = false;
+    removeStore(STORE_KEY);
+    showMessage('Klucz zapomniany na tym urządzeniu.', 'ok');
+  }
+
+  // ------------------------------------------------------------------
+  // Loading
+  // ------------------------------------------------------------------
+
+  function loadFromApi() {
+    var repo = el.repo.value.trim();
+    var key = el.key.value.trim();
+    if (!REPO_PATTERN.test(repo)) {
+      showMessage('Wpisz repozytorium jako właściciel/nazwa.', 'error');
+      return;
+    }
+    if (!key) {
+      showMessage('Wklej klucz dostępu.', 'error');
+      return;
+    }
+    if (!confirmDiscard()) return;
+    writeStore(STORE_REPO, repo);
+    if (el.remember.checked) writeStore(STORE_KEY, key);
+    else removeStore(STORE_KEY);
+    state.repo = repo;
+    state.key = key;
+    showMessage('Wczytywanie…', 'info');
+    el.load.disabled = true;
+
+    Promise.all([getFile(SCHEMA_FILE, false), getFile(VALUES_FILE, true)])
+      .then(function (files) {
+        var schemaText = files[0].text;
+        var values = files[1];
+        start('api', parseJson(schemaText, SCHEMA_FILE), values.text === null ? null : parseJson(values.text, VALUES_FILE), values.sha);
+      })
+      .catch(function (error) { showMessage(error.message, 'error'); })
+      .then(function () { el.load.disabled = false; });
+  }
+
+  function openPreview() {
+    var schemaFile = el.schemaFile.files[0];
+    var valuesFile = el.valuesFile.files[0];
+    if (!schemaFile) {
+      showMessage('Wybierz plik listy (schema.json).', 'error');
+      return;
+    }
+    if (!confirmDiscard()) return;
+    Promise.all([readLocal(schemaFile), valuesFile ? readLocal(valuesFile) : Promise.resolve(null)])
+      .then(function (texts) {
+        var values = texts[1] === null || texts[1].trim() === '' ? null : parseJson(texts[1], VALUES_FILE);
+        start('preview', parseJson(texts[0], SCHEMA_FILE), values, null);
+      })
+      .catch(function (error) { showMessage(error.message, 'error'); });
+  }
+
+  function readLocal(file) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result)); };
+      reader.onerror = function () { reject(new Error('Nie da się odczytać pliku ' + file.name + '.')); };
+      reader.readAsText(file, 'utf-8');
+    });
+  }
+
+  function parseJson(text, name) {
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      throw new Error('Plik ' + name + ' jest zepsuty (to nie jest poprawny JSON).');
+    }
+  }
+
+  function apiHeaders() {
+    return {
+      'Accept': 'application/vnd.github+json',
+      'Authorization': 'Bearer ' + state.key,
+      'X-GitHub-Api-Version': API_VERSION
+    };
+  }
+
+  function contentsUrl(file) {
+    return API + '/repos/' + state.repo + '/contents/' + file;
+  }
+
+  /** Reads one file: { text, sha }; a missing optional file gives text null. */
+  function getFile(file, optional) {
+    return fetch(contentsUrl(file), {
+      method: 'GET',
+      headers: apiHeaders(),
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+      credentials: 'omit'
+    }).then(function (response) {
+      if (response.status === 404 && optional) return { text: null, sha: null };
+      if (!response.ok) throw new Error(httpProblem(response.status, file));
+      return response.json().then(function (body) {
+        if (typeof body.content !== 'string') throw new Error('Plik ' + file + ' jest za duży albo to nie plik.');
+        return { text: decodeBase64(body.content), sha: body.sha };
+      });
+    }, function () {
+      throw new Error('Brak połączenia z api.github.com.');
+    });
+  }
+
+  function httpProblem(status, file) {
+    if (status === 401) return 'Zły albo wygasły klucz (401).';
+    if (status === 403) return 'Klucz nie ma dostępu albo skończył się limit zapytań (403).';
+    if (status === 404) return 'Nie ma pliku ' + file + ' albo klucz nie widzi repozytorium (404).';
+    if (status === 409) return 'Ktoś zapisał w międzyczasie (409).';
+    if (status === 422) return 'GitHub odrzucił zapis (422).';
+    if (status === 429) return 'Limit zapytań (429). Spróbuj za chwilę.';
+    return 'Błąd GitHuba (' + status + ').';
+  }
+
+  function decodeBase64(text) {
+    var binary = atob(text.replace(/\s/g, ''));
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+
+  function encodeBase64(text) {
+    var bytes = new TextEncoder().encode(text);
+    var binary = '';
+    var chunk = 0x8000;
+    for (var i = 0; i < bytes.length; i += chunk)
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    return btoa(binary);
+  }
+
+  function confirmDiscard() {
+    if (!state.schema || countUnsaved() === 0) return true;
+    return window.confirm('Masz niezapisane zmiany. Wczytać mimo to?');
+  }
+
+  // ------------------------------------------------------------------
+  // Model
+  // ------------------------------------------------------------------
+
+  function start(mode, schema, valuesFile, sha) {
+    if (!schema || schema.format !== FORMAT || !Array.isArray(schema.groups))
+      throw new Error('Plik listy ma inny format niż ta strona (oczekiwany ' + FORMAT + ').');
+    state.mode = mode;
+    state.schema = schema;
+    state.sha = sha;
+    indexSchema(schema);
+    readValues(valuesFile || {});
+    render();
+    el.editor.hidden = false;
+    var parts = [mode === 'preview'
+      ? 'Podgląd z plików: nic nie zostanie wysłane.'
+      : 'Wczytano z repozytorium.'];
+    if (state.unknown.length) parts.push('W pliku: ' + count(state.unknown.length, 'klucz', 'klucze', 'kluczy') + ' spoza listy; przy zapisie zostaną usunięte.');
+    if (state.fileErrors.length) parts.push('W pliku: ' + count(state.fileErrors.length, 'zła wartość', 'złe wartości', 'złych wartości') + ' (gra odrzuca taki plik); popraw pola na czerwono.');
+    showMessage(parts.join(' '), state.fileErrors.length ? 'error' : 'ok');
+  }
+
+  function indexSchema(schema) {
+    state.fields = {};
+    state.order = [];
+    schema.groups.forEach(function (group) {
+      (group.fields || []).forEach(function (field) {
+        field.group = group.id;
+        addField(field.key, field);
+      });
+    });
+    var units = schema.units;
+    if (units && Array.isArray(units.fields) && Array.isArray(units.rows)) {
+      units.rows.forEach(function (row) {
+        units.fields.forEach(function (unitField) {
+          var key = UNIT_PREFIX + row.id + '.' + unitField.key;
+          addField(key, {
+            key: key,
+            type: unitField.type,
+            min: unitField.min,
+            max: unitField.max,
+            'default': row.defaults ? row.defaults[unitField.key] : undefined,
+            description: unitField.description,
+            unitId: row.id,
+            unitName: row.name,
+            fieldKey: unitField.key
+          });
+        });
+      });
+    }
+  }
+
+  function addField(key, field) {
+    if (typeof field['default'] !== 'number') field['default'] = field.min;
+    state.fields[key] = field;
+    state.order.push(key);
+  }
+
+  function readValues(file) {
+    state.current = {};
+    state.invalid = {};
+    state.unknown = [];
+    state.fileErrors = [];
+    state.order.forEach(function (key) { state.current[key] = state.fields[key]['default']; });
+
+    var values = file.values && typeof file.values === 'object' ? file.values : {};
+    Object.keys(values).forEach(function (key) {
+      var field = state.fields[key];
+      if (!field) {
+        state.unknown.push(key);
+        return;
+      }
+      var raw = values[key];
+      var number = typeof raw === 'boolean' ? (raw ? 1 : 0) : raw;
+      var problem = check(field, number);
+      if (problem) {
+        state.fileErrors.push(key + ': ' + problem);
+        state.invalid[key] = problem;
+        state.current[key] = typeof number === 'number' ? number : field['default'];
+        return;
+      }
+      state.current[key] = number;
+    });
+
+    state.experiments = {};
+    var experiments = file.experiments && typeof file.experiments === 'object' ? file.experiments : {};
+    Object.keys(experiments).forEach(function (key) {
+      var entry = experiments[key] || {};
+      state.experiments[key] = {
+        decision: DECISIONS.some(function (d) { return d[0] === entry.decision; }) ? entry.decision : 'none',
+        notes: typeof entry.notes === 'string' ? entry.notes : ''
+      };
+    });
+    state.presets = file.presets && typeof file.presets === 'object' ? JSON.parse(JSON.stringify(file.presets)) : {};
+    state.savedAt = typeof file.savedAt === 'string' && !isNaN(Date.parse(file.savedAt)) ? new Date(file.savedAt) : null;
+    markLoaded();
+  }
+
+  function markLoaded() {
+    state.loaded = {};
+    state.order.forEach(function (key) { state.loaded[key] = state.current[key]; });
+    state.loadedExtras = extrasText();
+  }
+
+  function extrasText() {
+    return JSON.stringify({ e: cleanExperiments(), p: state.presets });
+  }
+
+  /** Same rules as the game: a number, whole for "int", 0 or 1 for "bool", inside min..max. */
+  function check(field, value) {
+    if (typeof value !== 'number' || !isFinite(value)) return 'nie jest liczbą';
+    if ((field.type === 'int' || field.type === 'bool') && Math.floor(value) !== value) return 'musi być liczbą całkowitą';
+    if (value < field.min || value > field.max) return 'jest poza zakresem ' + formatNumber(field.min) + '…' + formatNumber(field.max);
+    return null;
+  }
+
+  function isChanged(key) {
+    return state.current[key] !== state.fields[key]['default'];
+  }
+
+  function isUnsaved(key) {
+    return state.current[key] !== state.loaded[key] || Object.prototype.hasOwnProperty.call(state.invalid, key);
+  }
+
+  function countUnsaved() {
+    var count = 0;
+    state.order.forEach(function (key) { if (isUnsaved(key)) count++; });
+    if (extrasText() !== state.loadedExtras) count++;
+    return count;
+  }
+
+  function cleanExperiments() {
+    var result = {};
+    Object.keys(state.experiments).sort().forEach(function (key) {
+      var entry = state.experiments[key];
+      if (!state.fields[key] || state.fields[key].group !== EXPERIMENT_GROUP) return;
+      if (entry.decision === 'none' && !entry.notes) return;
+      result[key] = { decision: entry.decision, notes: entry.notes };
+    });
+    return result;
+  }
+
+  // ------------------------------------------------------------------
+  // Form
+  // ------------------------------------------------------------------
+
+  function render() {
+    renderBadge();
+    clear(el.groups);
+    state.schema.groups.forEach(function (group) { el.groups.appendChild(renderGroup(group)); });
+    renderUnits();
+    renderPresets();
+    refreshAll();
+  }
+
+  function renderGroup(group) {
+    var details = make('details', 'group');
+    details.dataset.group = group.id;
+    if (group.id === EXPERIMENT_GROUP) details.open = true;
+    var summary = make('summary', 'group-title');
+    summary.appendChild(make('span', 'group-name', group.title || group.id));
+    var count = make('span', 'group-count');
+    count.dataset.countFor = group.id;
+    summary.appendChild(count);
+    details.appendChild(summary);
+
+    var reset = make('button', 'link', 'przywróć domyślne w tej grupie');
+    reset.type = 'button';
+    reset.addEventListener('click', function () {
+      (group.fields || []).forEach(function (field) { setValue(field.key, field['default']); });
+      refreshAll();
+    });
+    details.appendChild(reset);
+
+    (group.fields || []).forEach(function (field) {
+      details.appendChild(group.id === EXPERIMENT_GROUP && field.experiment
+        ? renderExperiment(field)
+        : renderFieldRow(field.key));
+    });
+    return details;
+  }
+
+  function renderFieldRow(key) {
+    var field = state.fields[key];
+    var row = make('div', 'field');
+    row.dataset.key = key;
+    row.dataset.search = (key + ' ' + (field.description || '')).toLowerCase();
+
+    var text = make('div', 'field-text');
+    text.appendChild(make('code', 'field-key', key));
+    if (field.description) text.appendChild(make('p', 'field-desc', field.description));
+    text.appendChild(make('p', 'field-range', rangeText(field)));
+    row.appendChild(text);
+
+    var control = make('div', 'field-control');
+    control.appendChild(makeInput(key));
+    var reset = make('button', 'reset', '↺');
+    reset.type = 'button';
+    reset.title = 'przywróć domyślne';
+    reset.setAttribute('aria-label', 'przywróć domyślne: ' + key);
+    reset.addEventListener('click', function () {
+      setValue(key, field['default']);
+      refreshKey(key);
+    });
+    control.appendChild(reset);
+    row.appendChild(control);
+    row.appendChild(make('p', 'field-error'));
+    return row;
+  }
+
+  function renderExperiment(field) {
+    var box = make('div', 'experiment');
+    box.dataset.search = (field.key + ' ' + (field.description || '') + ' ' + (field.experiment.compare || '')).toLowerCase();
+    box.appendChild(renderFieldRow(field.key));
+
+    var info = make('dl', 'experiment-info');
+    [['Co porównujemy', field.experiment.compare], ['Warianty', field.experiment.variants], ['Na co patrzeć', field.experiment.watch]]
+      .forEach(function (pair) {
+        if (!pair[1]) return;
+        info.appendChild(make('dt', null, pair[0]));
+        info.appendChild(make('dd', null, pair[1]));
+      });
+    box.appendChild(info);
+
+    var entry = state.experiments[field.key] || { decision: 'none', notes: '' };
+    state.experiments[field.key] = entry;
+    var decisionRow = make('div', 'decision');
+    var label = make('label', null, 'Decyzja ');
+    var select = make('select');
+    DECISIONS.forEach(function (d) {
+      var option = make('option', null, d[1]);
+      option.value = d[0];
+      select.appendChild(option);
+    });
+    select.value = entry.decision;
+    select.addEventListener('change', function () {
+      entry.decision = select.value;
+      refreshDirty();
+    });
+    label.appendChild(select);
+    decisionRow.appendChild(label);
+    box.appendChild(decisionRow);
+
+    var notes = make('textarea', 'notes-input');
+    notes.rows = 2;
+    notes.placeholder = 'Notatki';
+    notes.setAttribute('aria-label', 'Notatki: ' + field.key);
+    notes.value = entry.notes;
+    notes.addEventListener('input', function () {
+      entry.notes = notes.value;
+      refreshDirty();
+    });
+    box.appendChild(notes);
+
+    var related = (field.experiment.related || []).filter(function (key) { return state.fields[key]; });
+    if (related.length) {
+      var list = make('div', 'related');
+      list.appendChild(make('p', 'related-title', 'Liczby tego eksperymentu (te same pola co w swoich grupach)'));
+      related.forEach(function (key) {
+        var row = renderFieldRow(key);
+        row.classList.add('related-field');
+        list.appendChild(row);
+      });
+      box.appendChild(list);
+    }
+    return box;
+  }
+
+  function makeInput(key) {
+    var field = state.fields[key];
+    var input = make('input', 'value-input');
+    input.dataset.input = key;
+    input.setAttribute('aria-label', key);
+    if (field.type === 'bool') {
+      input.type = 'checkbox';
+      input.addEventListener('change', function () {
+        setValue(key, input.checked ? 1 : 0);
+        refreshKey(key);
+      });
+    } else {
+      input.type = 'text';
+      input.inputMode = field.type === 'int' && field.min >= 0 ? 'numeric' : 'decimal';
+      input.autocomplete = 'off';
+      input.addEventListener('input', function () {
+        onTyped(key, input.value);
+        refreshKey(key, input);
+      });
+    }
+    return input;
+  }
+
+  function onTyped(key, text) {
+    var field = state.fields[key];
+    var cleaned = text.trim().replace(',', '.');
+    var number = cleaned === '' ? NaN : Number(cleaned);
+    var problem = check(field, number);
+    if (problem) {
+      state.invalid[key] = problem;
+      return;
+    }
+    delete state.invalid[key];
+    state.current[key] = number;
+  }
+
+  function setValue(key, value) {
+    delete state.invalid[key];
+    state.current[key] = value;
+  }
+
+  // ------------------------------------------------------------------
+  // Units table
+  // ------------------------------------------------------------------
+
+  function renderUnits() {
+    clear(el.units);
+    var units = state.schema.units;
+    if (!units || !Array.isArray(units.rows) || !units.rows.length) {
+      el.units.hidden = true;
+      return;
+    }
+    el.units.hidden = false;
+    el.units.appendChild(make('h2', null, units.title || 'Tabela'));
+    el.units.appendChild(make('p', 'hint', 'Przewiń tabelę w bok. Opis kolumny pokazuje się po najechaniu albo przytrzymaniu nazwy.'));
+    var wrap = make('div', 'table-wrap');
+    var table = make('table', 'units-table');
+    var head = make('tr');
+    head.appendChild(make('th', 'sticky', ''));
+    units.fields.forEach(function (unitField) {
+      var th = make('th', null, unitField.key);
+      th.title = (unitField.description || '') + ' (' + formatNumber(unitField.min) + '…' + formatNumber(unitField.max) + ')';
+      th.dataset.column = unitField.key;
+      th.dataset.search = (unitField.key + ' ' + (unitField.description || '')).toLowerCase();
+      head.appendChild(th);
+    });
+    var thead = make('thead');
+    thead.appendChild(head);
+    table.appendChild(thead);
+    var body = make('tbody');
+    units.rows.forEach(function (row) {
+      var tr = make('tr');
+      tr.dataset.unit = row.id;
+      tr.dataset.search = (row.name + ' ' + row.id).toLowerCase();
+      var name = make('th', 'sticky');
+      name.appendChild(make('span', null, row.name));
+      var reset = make('button', 'reset', '↺');
+      reset.type = 'button';
+      reset.title = 'przywróć domyślne w tym wierszu';
+      reset.setAttribute('aria-label', 'przywróć domyślne: ' + row.name);
+      reset.addEventListener('click', function () {
+        units.fields.forEach(function (unitField) {
+          var key = UNIT_PREFIX + row.id + '.' + unitField.key;
+          setValue(key, state.fields[key]['default']);
+        });
+        refreshAll();
+      });
+      name.appendChild(reset);
+      tr.appendChild(name);
+      units.fields.forEach(function (unitField) {
+        var key = UNIT_PREFIX + row.id + '.' + unitField.key;
+        var td = make('td', 'cell');
+        td.dataset.key = key;
+        td.dataset.column = unitField.key;
+        td.appendChild(makeInput(key));
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    wrap.appendChild(table);
+    el.units.appendChild(wrap);
+  }
+
+  // ------------------------------------------------------------------
+  // Presets (saved sets of values, kept in values.json)
+  // ------------------------------------------------------------------
+
+  function renderPresets() {
+    clear(el.presets);
+    el.presets.appendChild(make('h2', null, 'Zestawy'));
+    el.presets.appendChild(make('p', 'hint', 'Zestaw zapamiętuje wszystkie zmienione wartości. Wczytanie zestawu ustawia resztę na domyślne. Zestawy trafiają do pliku przy „Zapisz”.'));
+    var row = make('div', 'buttons');
+    var name = make('input');
+    name.type = 'text';
+    name.placeholder = 'nazwa zestawu';
+    name.setAttribute('aria-label', 'nazwa zestawu');
+    var add = make('button', null, 'Zapisz bieżące jako zestaw');
+    add.type = 'button';
+    add.addEventListener('click', function () {
+      var title = name.value.trim();
+      if (!title) {
+        showMessage('Wpisz nazwę zestawu.', 'error');
+        return;
+      }
+      if (Object.keys(state.invalid).length) {
+        showMessage('Najpierw popraw pola na czerwono.', 'error');
+        return;
+      }
+      if (state.presets[title] && !window.confirm('Zestaw „' + title + '” już jest. Nadpisać?')) return;
+      state.presets[title] = changedValues();
+      renderPresets();
+      refreshDirty();
+    });
+    row.appendChild(name);
+    row.appendChild(add);
+    el.presets.appendChild(row);
+
+    var names = Object.keys(state.presets).sort();
+    if (!names.length) {
+      el.presets.appendChild(make('p', 'hint', 'Brak zestawów.'));
+      return;
+    }
+    var list = make('ul', 'preset-list');
+    names.forEach(function (title) {
+      var item = make('li');
+      var values = state.presets[title] || {};
+      item.appendChild(make('span', 'preset-name', title));
+      item.appendChild(make('span', 'preset-size', count(Object.keys(values).length, 'zmiana', 'zmiany', 'zmian')));
+      var load = make('button', null, 'Wczytaj');
+      load.type = 'button';
+      load.addEventListener('click', function () { loadPreset(title); });
+      var remove = make('button', null, 'Usuń');
+      remove.type = 'button';
+      remove.addEventListener('click', function () {
+        if (!window.confirm('Usunąć zestaw „' + title + '”?')) return;
+        delete state.presets[title];
+        renderPresets();
+        refreshDirty();
+      });
+      item.appendChild(load);
+      item.appendChild(remove);
+      list.appendChild(item);
+    });
+    el.presets.appendChild(list);
+  }
+
+  function loadPreset(title) {
+    var values = state.presets[title] || {};
+    var skipped = 0;
+    state.order.forEach(function (key) { setValue(key, state.fields[key]['default']); });
+    Object.keys(values).forEach(function (key) {
+      var field = state.fields[key];
+      var number = typeof values[key] === 'boolean' ? (values[key] ? 1 : 0) : values[key];
+      if (!field || check(field, number)) {
+        skipped++;
+        return;
+      }
+      state.current[key] = number;
+    });
+    refreshAll();
+    showMessage('Wczytano zestaw „' + title + '”' + (skipped ? ' (pominięto: ' + count(skipped, 'wartość', 'wartości', 'wartości') + ' spoza listy albo zakresu)' : '') + '. Zapisz, żeby gra go dostała.', 'ok');
+  }
+
+  function changedValues() {
+    var result = {};
+    state.order.forEach(function (key) {
+      if (isChanged(key)) result[key] = fileValue(key);
+    });
+    return result;
+  }
+
+  function fileValue(key) {
+    return state.fields[key].type === 'bool' ? state.current[key] !== 0 : state.current[key];
+  }
+
+  // ------------------------------------------------------------------
+  // View refresh
+  // ------------------------------------------------------------------
+
+  function refreshAll() {
+    state.order.forEach(function (key) { refreshKey(key, null, true); });
+    refreshCounts();
+    refreshDirty();
+    applyFilter();
+  }
+
+  /** Updates every place that shows this key (a field can show twice: its group and an experiment). */
+  function refreshKey(key, source, quiet) {
+    var field = state.fields[key];
+    var problem = state.invalid[key] || null;
+    document.querySelectorAll('[data-input="' + cssEscape(key) + '"]').forEach(function (input) {
+      // The box being typed in keeps its text; the other copies show the last good value.
+      if (input === source || (problem && input === document.activeElement)) return;
+      if (field.type === 'bool') input.checked = state.current[key] !== 0;
+      else input.value = formatNumber(state.current[key]);
+    });
+    document.querySelectorAll('[data-key="' + cssEscape(key) + '"]').forEach(function (holder) {
+      holder.classList.toggle('changed', isChanged(key));
+      holder.classList.toggle('unsaved', isUnsaved(key));
+      holder.classList.toggle('invalid', !!problem);
+      var error = holder.querySelector('.field-error');
+      if (error) error.textContent = problem ? 'Wartość ' + problem + '.' : '';
+      if (holder.classList.contains('cell')) holder.title = problem ? 'Wartość ' + problem + '.' : field.description + ' (domyślnie ' + formatNumber(field['default']) + ')';
+    });
+    if (!quiet) {
+      refreshCounts();
+      refreshDirty();
+      if (el.onlyChanged.checked) applyFilter();
+    }
+  }
+
+  function refreshCounts() {
+    state.schema.groups.forEach(function (group) {
+      var changed = 0;
+      (group.fields || []).forEach(function (field) { if (isChanged(field.key)) changed++; });
+      var label = el.groups.querySelector('[data-count-for="' + cssEscape(group.id) + '"]');
+      if (label) label.textContent = changed ? 'zmienione: ' + changed : '';
+    });
+  }
+
+  function refreshDirty() {
+    var unsaved = countUnsaved();
+    var invalid = Object.keys(state.invalid).length;
+    var parts = [];
+    if (unsaved) parts.push('Niezapisane zmiany: ' + unsaved);
+    if (invalid) parts.push('Złe wartości: ' + invalid);
+    el.dirty.textContent = parts.join(' · ');
+    el.dirty.classList.toggle('warn', invalid > 0);
+    el.save.textContent = state.mode === 'preview' ? 'Zapisz (pobierz plik)' : 'Zapisz';
+  }
+
+  function applyFilter() {
+    if (!state.schema) return;
+    var term = el.search.value.trim().toLowerCase();
+    var onlyChanged = el.onlyChanged.checked;
+
+    el.groups.querySelectorAll('.group').forEach(function (group) {
+      var visible = 0;
+      group.querySelectorAll(':scope > .field, :scope > .experiment').forEach(function (item) {
+        var key = item.classList.contains('experiment') ? item.querySelector('.field').dataset.key : item.dataset.key;
+        var related = item.classList.contains('experiment') ? Array.prototype.map.call(item.querySelectorAll('.related-field'), function (r) { return r.dataset.key; }) : [];
+        var matches = !term || item.dataset.search.indexOf(term) >= 0 ||
+          related.some(function (k) { return k.toLowerCase().indexOf(term) >= 0; });
+        var changed = !onlyChanged || isChanged(key) || related.some(isChanged);
+        var show = matches && changed;
+        item.hidden = !show;
+        if (show) visible++;
+      });
+      group.hidden = visible === 0;
+      if ((term || onlyChanged) && visible) group.open = true;
+    });
+
+    var table = el.units.querySelector('table');
+    if (!table) return;
+    var rows = table.querySelectorAll('tbody tr');
+    var heads = table.querySelectorAll('thead th[data-column]');
+    var rowMatch = term && Array.prototype.some.call(rows, function (r) { return r.dataset.search.indexOf(term) >= 0; });
+    var columnsShown = {};
+    heads.forEach(function (th) {
+      var column = th.dataset.column;
+      var byTerm = !term || rowMatch || th.dataset.search.indexOf(term) >= 0;
+      var byChange = !onlyChanged || Array.prototype.some.call(rows, function (r) {
+        return isChanged(UNIT_PREFIX + r.dataset.unit + '.' + column);
+      });
+      columnsShown[column] = byTerm && byChange;
+      th.hidden = !columnsShown[column];
+    });
+    var anyRow = false;
+    rows.forEach(function (r) {
+      var byTerm = !term || !rowMatch || r.dataset.search.indexOf(term) >= 0;
+      var byChange = !onlyChanged || Array.prototype.some.call(r.querySelectorAll('td'), function (td) { return isChanged(td.dataset.key); });
+      r.hidden = !(byTerm && byChange);
+      if (!r.hidden) anyRow = true;
+      r.querySelectorAll('td').forEach(function (td) { td.hidden = !columnsShown[td.dataset.column]; });
+    });
+    var anyColumn = Object.keys(columnsShown).some(function (c) { return columnsShown[c]; });
+    el.units.hidden = !(anyRow && anyColumn);
+  }
+
+  // ------------------------------------------------------------------
+  // Saving
+  // ------------------------------------------------------------------
+
+  function save() {
+    var invalid = Object.keys(state.invalid);
+    if (invalid.length) {
+      showMessage('Nie zapisano: ' + count(invalid.length, 'zła wartość', 'złe wartości', 'złych wartości') + ' (pola na czerwono), np. ' + invalid[0] + ' ' + state.invalid[invalid[0]] + '.', 'error');
+      return;
+    }
+    var removedPresetKeys = 0;
+    var presets = {};
+    Object.keys(state.presets).sort().forEach(function (title) {
+      var values = state.presets[title] || {};
+      presets[title] = {};
+      Object.keys(values).forEach(function (key) {
+        if (state.fields[key]) presets[title][key] = values[key];
+        else removedPresetKeys++;
+      });
+    });
+    var removed = state.unknown.length + removedPresetKeys;
+    var savedAt = new Date();
+    var file = {
+      format: FORMAT,
+      savedAt: savedAt.toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      values: changedValues(),
+      experiments: cleanExperiments(),
+      presets: presets
+    };
+    var text = JSON.stringify(file, null, 2) + '\n';
+    var removedText = removed ? ' Usunięto spoza listy: ' + count(removed, 'klucz', 'klucze', 'kluczy') + '.' : '';
+
+    if (state.mode === 'preview') {
+      download(text);
+      afterSave(savedAt, presets);
+      showMessage('Podgląd: plik values.json pobrany na to urządzenie, nic nie wysłano.' + removedText, 'ok');
+      return;
+    }
+
+    el.save.disabled = true;
+    showMessage('Zapisywanie…', 'info');
+    var body = { message: 'Ustawienia z panelu ' + file.savedAt, content: encodeBase64(text) };
+    if (state.sha) body.sha = state.sha;
+    fetch(contentsUrl(VALUES_FILE), {
+      method: 'PUT',
+      headers: apiHeaders(),
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+      credentials: 'omit',
+      body: JSON.stringify(body)
+    }).then(function (response) {
+      if (response.status === 409 || response.status === 422) {
+        throw new Error('Ktoś zapisał plik w międzyczasie. Twoje zmiany są jeszcze na stronie: zapisz je jako zestaw, wczytaj od nowa i wczytaj zestaw.');
+      }
+      if (!response.ok) throw new Error('Nie zapisano. ' + httpProblem(response.status, VALUES_FILE));
+      return response.json();
+    }, function () {
+      throw new Error('Nie zapisano: brak połączenia z api.github.com.');
+    }).then(function (result) {
+      state.sha = result && result.content ? result.content.sha : state.sha;
+      afterSave(savedAt, presets);
+      showMessage('Zapisano. Gra weźmie te wartości na starcie następnego meczu.' + removedText, 'ok');
+    }).catch(function (error) {
+      showMessage(error.message, 'error');
+    }).then(function () {
+      el.save.disabled = false;
+    });
+  }
+
+  function afterSave(savedAt, presets) {
+    state.presets = presets;
+    state.savedAt = savedAt;
+    state.unknown = [];
+    state.fileErrors = [];
+    markLoaded();
+    renderBadge();
+    renderPresets();
+    refreshAll();
+  }
+
+  function download(text) {
+    var blob = new Blob([text], { type: 'application/json' });
+    var link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = VALUES_FILE;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(function () { URL.revokeObjectURL(link.href); }, 1000);
+  }
+
+  // ------------------------------------------------------------------
+  // Badge, messages, helpers
+  // ------------------------------------------------------------------
+
+  function renderBadge() {
+    if (!state.savedAt) {
+      el.badge.textContent = 'Zapisano: jeszcze nigdy';
+    } else {
+      el.badge.textContent = 'Zapisano: ' + polishTime(state.savedAt);
+    }
+    if (state.mode === 'preview') el.badge.textContent += ' (podgląd)';
+    el.badge.hidden = false;
+  }
+
+  /** "2026-12-09 22:14:03" in Polish time (Europe/Warsaw), to the second. */
+  function polishTime(date) {
+    var parts = {};
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Europe/Warsaw',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      hourCycle: 'h23'
+    }).formatToParts(date).forEach(function (p) { parts[p.type] = p.value; });
+    return parts.year + '-' + parts.month + '-' + parts.day + ' ' + parts.hour + ':' + parts.minute + ':' + parts.second;
+  }
+
+  function showMessage(text, kind) {
+    el.message.textContent = text;
+    el.message.className = 'message ' + (kind || 'info');
+    el.message.hidden = false;
+  }
+
+  function rangeText(field) {
+    if (field.type === 'bool') return 'przełącznik · domyślnie ' + (field['default'] ? 'włączone' : 'wyłączone');
+    return (field.type === 'int' ? 'liczba całkowita' : 'liczba') + ' ' + formatNumber(field.min) + '…' + formatNumber(field.max) +
+      ' · domyślnie ' + formatNumber(field['default']);
+  }
+
+  /** "1 klucz", "3 klucze", "5 kluczy": the Polish form for the number. */
+  function count(n, one, few, many) {
+    var tens = n % 100;
+    var form = n === 1 ? one : (n % 10 >= 2 && n % 10 <= 4 && (tens < 12 || tens > 14)) ? few : many;
+    return n + ' ' + form;
+  }
+
+  function formatNumber(value) {
+    if (typeof value !== 'number' || !isFinite(value)) return String(value);
+    return String(Math.round(value * 1e6) / 1e6);
+  }
+
+  function cssEscape(text) {
+    return window.CSS && CSS.escape ? CSS.escape(text) : String(text).replace(/["\\\[\]]/g, '\\$&');
+  }
+
+  function make(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+})();
