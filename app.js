@@ -719,7 +719,7 @@
     name.type = 'text';
     name.placeholder = 'nazwa zestawu';
     name.setAttribute('aria-label', 'nazwa zestawu');
-    var add = make('button', null, 'Zapisz bieżące jako zestaw');
+    var add = make('button', null, 'Zapisz zestaw');
     add.type = 'button';
     add.addEventListener('click', function () {
       var title = name.value.trim();
