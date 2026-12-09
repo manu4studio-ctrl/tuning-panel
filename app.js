@@ -502,6 +502,17 @@
       });
     body.appendChild(info);
 
+    var proposed = field.experiment.proposed;
+    if (proposed && proposed.values && typeof proposed.values === 'object' && Object.keys(proposed.values).length) {
+      var proposal = make('div', 'proposal');
+      if (proposed.note) proposal.appendChild(make('p', 'hint', 'Propozycja: ' + proposed.note));
+      var apply = make('button', null, 'ustaw proponowane liczby');
+      apply.type = 'button';
+      apply.addEventListener('click', function () { applyProposal(field.key, proposed.values); });
+      proposal.appendChild(apply);
+      body.appendChild(proposal);
+    }
+
     var entry = state.experiments[field.key] || { decision: 'none', notes: '' };
     state.experiments[field.key] = entry;
     var decisionRow = make('div', 'decision');
@@ -784,6 +795,28 @@
     });
     refreshAll();
     showMessage('Wczytano zestaw „' + title + '”' + (skipped ? ' (pominięto: ' + count(skipped, 'wartość', 'wartości', 'wartości') + ' spoza listy albo zakresu)' : '') + '. Zapisz, żeby gra go dostała.', 'ok');
+  }
+
+  // Fills the form with an experiment's proposed values from the schema; the game
+  // gets them only after the usual "Zapisz".
+  function applyProposal(experimentKey, values) {
+    var skipped = 0;
+    var set = 0;
+    Object.keys(values).forEach(function (key) {
+      var field = state.fields[key];
+      var number = typeof values[key] === 'boolean' ? (values[key] ? 1 : 0) : values[key];
+      if (!field || typeof number !== 'number' || check(field, number)) {
+        skipped++;
+        return;
+      }
+      state.current[key] = number;
+      delete state.invalid[key];
+      set++;
+    });
+    refreshAll();
+    showMessage('Ustawiono proponowane liczby: ' + count(set, 'wartość', 'wartości', 'wartości') +
+      (skipped ? ' (pominięto: ' + count(skipped, 'wartość', 'wartości', 'wartości') + ' spoza listy albo zakresu)' : '') +
+      ' przy „' + experimentKey + '”. Zapisz, żeby gra je dostała.', skipped ? 'error' : 'ok');
   }
 
   function changedValues() {

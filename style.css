@@ -210,6 +210,8 @@ button.link { border: none; background: none; color: var(--accent); padding: 4px
 .experiment-info dt { color: var(--muted); }
 .experiment-info dd { margin: 0; }
 .decision { margin: 8px 12px 4px; }
+.proposal { margin: 8px 12px 4px; }
+.proposal .hint { margin: 0 0 6px; }
 .decision select { width: auto; min-width: 180px; }
 .experiment .notes-input { display: block; width: calc(100% - 24px); margin: 4px 12px; }
 .related { margin: 8px 12px 0; border-left: 3px solid var(--line); padding-left: 8px; }
