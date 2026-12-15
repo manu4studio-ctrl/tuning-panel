@@ -2,7 +2,7 @@
 <html lang="pl">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="robots" content="noindex, nofollow">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
@@ -11,6 +11,8 @@
   <script src="app.js" defer></script>
 </head>
 <body>
+  <div id="toasts" class="toasts" role="alert" aria-live="assertive"></div>
+
   <header class="top">
     <h1>Panel ustawień</h1>
     <div id="badge" class="badge" hidden></div>
@@ -32,8 +34,8 @@
     <label class="check"><input id="remember" type="checkbox"> zapamiętaj klucz na tym urządzeniu</label>
     <p class="hint">Klucz trafia tylko do api.github.com. Bez zaznaczenia znika po zamknięciu karty. Na cudzym komputerze nie zaznaczaj.</p>
     <div class="buttons">
-      <button id="load" type="button" class="primary">Wczytaj</button>
       <button id="forget" type="button">Zapomnij klucz</button>
+      <button id="load" type="button" class="primary">Wczytaj</button>
     </div>
     <details class="preview">
       <summary>Podgląd z plików (bez sieci i bez klucza)</summary>
@@ -44,18 +46,20 @@
         <input id="valuesFile" type="file" accept=".json,application/json">
       </div>
       <p class="hint">W podglądzie „Zapisz” nic nie wysyła: pobiera gotowy plik values.json na to urządzenie.</p>
-      <div class="buttons"><button id="preview" type="button">Otwórz podgląd</button></div>
+      <div class="buttons end"><button id="preview" type="button">Otwórz podgląd</button></div>
     </details>
   </section>
 
   <p id="message" class="message" role="status" aria-live="polite" hidden></p>
 
   <main id="editor" hidden>
-    <div class="toolbar">
-      <input id="search" type="search" placeholder="Szukaj zmiennej albo opisu" autocomplete="off">
-      <label class="check"><input id="onlyChanged" type="checkbox"> tylko zmienione</label>
-      <span id="dirty" class="dirty-note"></span>
-      <button id="save" type="button" class="primary">Zapisz</button>
+    <div id="bottomBar" class="bottom-bar">
+      <input id="search" type="search" placeholder="Szukaj" aria-label="Szukaj zmiennej albo opisu" autocomplete="off">
+      <label class="icon-toggle" title="tylko zmienione">
+        <input id="onlyChanged" type="checkbox" aria-label="tylko zmienione">
+        <span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" focusable="false"><path d="M3 5h18l-7 8v6l-4-2v-4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg></span>
+      </label>
+      <button id="save" type="button" class="primary save" disabled><span id="saveText">Zapisz</span><span id="dirty" class="save-count"></span></button>
     </div>
     <div id="notes" class="notes"></div>
     <div id="groups"></div>

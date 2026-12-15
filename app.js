@@ -41,7 +41,8 @@
     savedAt: null,       // Date of the loaded or last saved file
     sha: null,
     unknown: [],         // keys of the loaded file that the list does not know
-    fileErrors: []       // values of the loaded file that break the rules
+    fileErrors: [],      // values of the loaded file that break the rules
+    saving: false        // a write to the repository is under way
   };
 
   var el = {};
@@ -51,7 +52,7 @@
   function init() {
     ['badge', 'connect', 'connectLine', 'connectText', 'connectChange',
       'repo', 'key', 'remember', 'load', 'forget', 'schemaFile', 'valuesFile', 'preview',
-      'message', 'editor', 'search', 'onlyChanged', 'dirty', 'save', 'notes', 'groups', 'units', 'presets']
+      'message', 'toasts', 'editor', 'search', 'onlyChanged', 'dirty', 'save', 'saveText', 'notes', 'groups', 'units', 'presets']
       .forEach(function (id) { el[id] = document.getElementById(id); });
 
     el.repo.value = readStore(STORE_REPO) || '';
@@ -417,7 +418,7 @@
     if (group.id === EXPERIMENT_GROUP) {
       var tools = make('div', 'group-tools');
       tools.appendChild(reset);
-      [['rozwiń wszystkie', true], ['zwiń wszystkie', false]].forEach(function (pair) {
+      [['zwiń wszystkie', false], ['rozwiń wszystkie', true]].forEach(function (pair) {
         var button = make('button', 'link', pair[0]);
         button.type = 'button';
         button.addEventListener('click', function () { setAllExperiments(pair[1]); });
@@ -449,7 +450,6 @@
     row.appendChild(text);
 
     var control = make('div', 'field-control');
-    control.appendChild(makeInput(key));
     var reset = make('button', 'reset', '↺');
     reset.type = 'button';
     reset.title = 'przywróć domyślne';
@@ -459,6 +459,7 @@
       refreshKey(key);
     });
     control.appendChild(reset);
+    control.appendChild(makeInput(key));
     row.appendChild(control);
     row.appendChild(make('p', 'field-error'));
     return row;
@@ -725,7 +726,7 @@
     clear(el.presets);
     el.presets.appendChild(make('h2', null, 'Zestawy'));
     el.presets.appendChild(make('p', 'hint', 'Zestaw zapamiętuje wszystkie zmienione wartości. Wczytanie zestawu ustawia resztę na domyślne. Zestawy trafiają do pliku przy „Zapisz”.'));
-    var row = make('div', 'buttons');
+    var row = make('div', 'buttons end');
     var name = make('input');
     name.type = 'text';
     name.placeholder = 'nazwa zestawu';
@@ -773,8 +774,8 @@
         renderPresets();
         refreshDirty();
       });
-      item.appendChild(load);
       item.appendChild(remove);
+      item.appendChild(load);
       list.appendChild(item);
     });
     el.presets.appendChild(list);
@@ -888,9 +889,15 @@
     var parts = [];
     if (unsaved) parts.push('Niezapisane zmiany: ' + unsaved);
     if (invalid) parts.push('Złe wartości: ' + invalid);
-    el.dirty.textContent = parts.join(' · ');
+    // The count sits on the save button; the full text is its tooltip.
+    el.dirty.textContent = unsaved && !state.saving ? String(unsaved) : '';
     el.dirty.classList.toggle('warn', invalid > 0);
-    el.save.textContent = state.mode === 'preview' ? 'Zapisz (pobierz plik)' : 'Zapisz';
+    el.saveText.textContent = state.saving ? 'Zapisywanie…' : 'Zapisz';
+    el.save.classList.toggle('busy', state.saving);
+    el.save.disabled = state.saving || unsaved === 0;
+    el.save.title = state.saving ? 'Zapisywanie…'
+      : (parts.length ? parts.join(' · ') : 'Brak niezapisanych zmian') +
+        (state.mode === 'preview' ? ' (podgląd: zapis pobiera plik values.json)' : '');
   }
 
   function applyFilter() {
@@ -981,12 +988,12 @@
     if (state.mode === 'preview') {
       download(text);
       afterSave(savedAt, presets);
-      showMessage('Podgląd: plik values.json pobrany na to urządzenie, nic nie wysłano.' + removedText, 'ok');
+      if (removedText) showMessage(removedText.trim(), 'info');
       return;
     }
 
-    el.save.disabled = true;
-    showMessage('Zapisywanie…', 'info');
+    state.saving = true;
+    refreshDirty();
     var body = { message: 'Ustawienia z panelu ' + file.savedAt, content: encodeBase64(text) };
     if (state.sha) body.sha = state.sha;
     fetch(contentsUrl(VALUES_FILE), {
@@ -1006,16 +1013,19 @@
       throw new Error('Nie zapisano: brak połączenia z api.github.com.');
     }).then(function (result) {
       state.sha = result && result.content ? result.content.sha : state.sha;
+      state.saving = false;
       afterSave(savedAt, presets);
-      showMessage('Zapisano. Gra weźmie te wartości na starcie następnego meczu.' + removedText, 'ok');
+      if (removedText) showMessage(removedText.trim(), 'info');
     }).catch(function (error) {
       showMessage(error.message, 'error');
     }).then(function () {
-      el.save.disabled = false;
+      state.saving = false;
+      refreshDirty();
     });
   }
 
   function afterSave(savedAt, presets) {
+    el.message.hidden = true;   // no "saved" message: the grey button and the badge time say it
     state.presets = presets;
     state.savedAt = savedAt;
     state.unknown = [];
@@ -1063,10 +1073,30 @@
     return parts.year + '-' + parts.month + '-' + parts.day + ' ' + parts.hour + ':' + parts.minute + ':' + parts.second;
   }
 
+  /** Errors go to the top stack (they stay until X); other notes to the line under the connection. */
   function showMessage(text, kind) {
+    if (kind === 'error') {
+      el.message.hidden = true;
+      showError(text);
+      return;
+    }
     el.message.textContent = text;
     el.message.className = 'message ' + (kind || 'info');
     el.message.hidden = false;
+  }
+
+  function showError(text) {
+    var same = Array.prototype.some.call(el.toasts.querySelectorAll('.toast-text'), function (node) { return node.textContent === text; });
+    if (same) return;
+    var toast = make('div', 'toast');
+    toast.appendChild(make('span', 'toast-text', text));
+    var close = make('button', 'toast-close', '×');
+    close.type = 'button';
+    close.title = 'zamknij';
+    close.setAttribute('aria-label', 'zamknij komunikat');
+    close.addEventListener('click', function () { toast.remove(); });
+    toast.appendChild(close);
+    el.toasts.appendChild(toast);
   }
 
   function rangeText(field) {
