@@ -17,12 +17,8 @@
   var STORE_KEY = 'panel.key';
   var EXPERIMENT_GROUP = 'Experimental';
   var UNIT_PREFIX = 'units.';
-  var DECISIONS = [
-    ['none', 'bez decyzji'],
-    ['A', 'zostaje A'],
-    ['B', 'zostaje B'],
-    ['reject', 'odrzucam']
-  ];
+  // Saved by older versions of the page; shown only where a file still has them.
+  var OLD_DECISIONS = { A: 'zostaje A (stary zapis)', B: 'zostaje B (stary zapis)', reject: 'odrzucam (stary zapis)' };
   var REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
   var state = {
@@ -332,7 +328,7 @@
     Object.keys(experiments).forEach(function (key) {
       var entry = experiments[key] || {};
       state.experiments[key] = {
-        decision: DECISIONS.some(function (d) { return d[0] === entry.decision; }) ? entry.decision : 'none',
+        decision: decisionsFor(state.fields[key], entry.decision).some(function (d) { return d[0] === entry.decision; }) ? entry.decision : 'none',
         notes: typeof entry.notes === 'string' ? entry.notes : ''
       };
     });
@@ -372,6 +368,22 @@
     state.order.forEach(function (key) { if (isUnsaved(key)) count++; });
     if (extrasText() !== state.loadedExtras) count++;
     return count;
+  }
+
+  /**
+   * The decisions an experiment can get: a switch stays on, a numbered one stays
+   * with one of its variants (0 is the state without it, so "usuwamy" covers it).
+   */
+  function decisionsFor(field, saved) {
+    var list = [['none', 'bez decyzji']];
+    if (field && field.type === 'int') {
+      for (var i = Math.max(1, field.min); i <= field.max; i++) list.push(['variant' + i, 'zostaje wariant ' + i]);
+    } else {
+      list.push(['keep', 'zostaje włączone']);
+    }
+    list.push(['fix', 'do poprawki'], ['remove', 'usuwamy']);
+    if (Object.prototype.hasOwnProperty.call(OLD_DECISIONS, saved)) list.push([saved, OLD_DECISIONS[saved]]);
+    return list;
   }
 
   function cleanExperiments() {
@@ -569,7 +581,7 @@
     var decisionRow = make('div', 'decision');
     var label = make('label', null, 'Decyzja ');
     var select = make('select');
-    DECISIONS.forEach(function (d) {
+    decisionsFor(field, entry.decision).forEach(function (d) {
       var option = make('option', null, d[1]);
       option.value = d[0];
       select.appendChild(option);
@@ -635,7 +647,8 @@
 
   function refreshExperiment(box) {
     var entry = state.experiments[box.dataset.experiment] || { decision: 'none' };
-    var decision = DECISIONS.filter(function (d) { return d[0] === entry.decision; })[0] || DECISIONS[0];
+    var options = decisionsFor(state.fields[box.dataset.experiment], entry.decision);
+    var decision = options.filter(function (d) { return d[0] === entry.decision; })[0] || options[0];
     var chip = box.querySelector('.decision-chip');
     chip.textContent = 'Decyzja: ' + decision[1];
     chip.classList.toggle('decided', entry.decision !== 'none');
