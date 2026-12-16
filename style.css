@@ -202,6 +202,12 @@ button.link { border: none; background: none; color: var(--accent); padding: 4px
 
 .group-count { color: #8a6d00; font-weight: 500; font-size: 0.9rem; }
 
+.group-title::before { content: "\25B8"; color: var(--muted); }
+details[open] > .group-title::before { content: "\25BE"; }
+.section { border-top: 2px solid var(--line); margin-top: 8px; }
+.section > .hint { margin: 0 0 4px; }
+.section-part-title { margin: 14px 0 4px; font-size: 1rem; }
+
 .field {
   display: grid;
   grid-template-columns: 1fr auto;

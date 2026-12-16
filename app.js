@@ -429,12 +429,62 @@
       details.appendChild(reset);
     }
 
+    var placed = {};
+    (Array.isArray(group.sections) ? group.sections : []).forEach(function (section) {
+      var box = renderSection(group, section, placed);
+      if (box) details.appendChild(box);
+    });
+    // Fields that no section names still show, after the sections.
     (group.fields || []).forEach(function (field) {
-      details.appendChild(group.id === EXPERIMENT_GROUP && field.experiment
-        ? renderExperiment(field)
-        : renderFieldRow(field.key));
+      if (!placed[field.key]) details.appendChild(renderGroupItem(group, field));
     });
     return details;
+  }
+
+  function renderGroupItem(group, field) {
+    return group.id === EXPERIMENT_GROUP && field.experiment ? renderExperiment(field) : renderFieldRow(field.key);
+  }
+
+  /**
+   * A folding section inside a group, described by the schema:
+   * { title, note, open, parts: [{ title, keys }] }. Keys the group does not
+   * have are skipped; each field shows only once.
+   */
+  function renderSection(group, section, placed) {
+    var box = make('details', 'section');
+    box.open = section.open === true;
+    var summary = make('summary', 'group-title');
+    summary.appendChild(make('span', 'group-name', section.title || ''));
+    summary.appendChild(make('span', 'group-count'));
+    box.appendChild(summary);
+    if (section.note) box.appendChild(make('p', 'hint', section.note));
+
+    var shown = 0;
+    (section.parts || []).forEach(function (part) {
+      var fields = (part.keys || []).map(function (key) { return state.fields[key]; })
+        .filter(function (field) { return field && field.group === group.id && !placed[field.key]; });
+      if (!fields.length) return;
+      var partBox = make('div', 'section-part');
+      if (part.title) partBox.appendChild(make('h3', 'section-part-title', part.title));
+      fields.forEach(function (field) {
+        placed[field.key] = true;
+        partBox.appendChild(renderGroupItem(group, field));
+        shown++;
+      });
+      box.appendChild(partBox);
+    });
+    return shown ? box : null;
+  }
+
+  /** The cards and rows of a group or section, without the numbers inside the cards. */
+  function itemsOf(box) {
+    return Array.prototype.filter.call(box.querySelectorAll('.experiment, .field'), function (item) {
+      return item.classList.contains('experiment') || !item.closest('.experiment');
+    });
+  }
+
+  function itemKey(item) {
+    return item.classList.contains('experiment') ? item.dataset.experiment : item.dataset.key;
   }
 
   function renderFieldRow(key) {
@@ -603,6 +653,7 @@
   }
 
   function setAllExperiments(open) {
+    if (open) el.groups.querySelectorAll('.section').forEach(function (box) { box.open = true; });
     el.groups.querySelectorAll('.experiment').forEach(function (box) { setExperimentOpen(box, open); });
   }
 
@@ -880,6 +931,10 @@
       var label = el.groups.querySelector('[data-count-for="' + cssEscape(group.id) + '"]');
       if (label) label.textContent = changed ? 'zmienione: ' + changed : '';
     });
+    el.groups.querySelectorAll('.section').forEach(function (box) {
+      var changed = itemsOf(box).filter(function (item) { return isChanged(itemKey(item)); }).length;
+      box.querySelector('.group-count').textContent = changed ? 'zmienione: ' + changed : '';
+    });
     refreshExperiments();
   }
 
@@ -907,7 +962,7 @@
 
     el.groups.querySelectorAll('.group').forEach(function (group) {
       var visible = 0;
-      group.querySelectorAll(':scope > .field, :scope > .experiment').forEach(function (item) {
+      itemsOf(group).forEach(function (item) {
         var key = item.classList.contains('experiment') ? item.querySelector('.field').dataset.key : item.dataset.key;
         var related = item.classList.contains('experiment') ? Array.prototype.map.call(item.querySelectorAll('.related-field'), function (r) { return r.dataset.key; }) : [];
         var ownMatch = !term || item.dataset.search.indexOf(term) >= 0;
@@ -924,6 +979,11 @@
       });
       group.hidden = visible === 0;
       if ((term || onlyChanged) && visible) group.open = true;
+      group.querySelectorAll('.section-part, .section').forEach(function (box) {
+        var any = itemsOf(box).some(function (item) { return !item.hidden; });
+        box.hidden = !any;
+        if ((term || onlyChanged) && any && box.classList.contains('section')) box.open = true;
+      });
     });
 
     var table = el.units.querySelector('table');
